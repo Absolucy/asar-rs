@@ -1,32 +1,36 @@
 [package]
 name = "asar"
 description = "A crate to read and write asar archives, often used by Electron apps."
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 authors = ["Lucy <lucy@absolucy.moe>"]
 license = "Apache-2.0 OR MIT"
 repository = "https://github.com/Absolucy/asar-rs"
-homepage = "https://github.com/Absolucy/asar-rs"
+
+[[bin]]
+name = "asar"
+path = "src/main.rs"
+required-features = ["cli"]
 
 [dependencies]
 byteorder = "1"
-clap = { version = "4", features = ["derive"] }
-color-eyre = "0.6"
+clap = { version = "4", features = ["derive"], optional = true }
+color-eyre = { version = "0.6", optional = true }
 hex = "0.4"
-is_executable = "1"
+is_executable = { version = "1", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_with = { version = "3", features = ["hex"] }
 sha2 = { version = "0.10", optional = true }
 thiserror = "1"
-walkdir = "2"
-wax = "0.6"
+walkdir = { version = "2", optional = true }
 
 [dev-dependencies]
 include_dir = "0.7"
 
 [features]
-default = ["write"]
+default = ["cli"]
+cli = ["write", "dep:clap", "dep:color-eyre", "dep:is_executable", "dep:walkdir"]
 integrity = ["sha2"]
 write = ["integrity"]
 check-integrity-on-read = ["integrity"]

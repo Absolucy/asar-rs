@@ -11,9 +11,7 @@ fn main() -> Result<()> {
 
 	match args.subcommand {
 		AppSubcommand::Pack(subargs) => app::pack::pack(subargs).wrap_err("failed to pack archive"),
-		AppSubcommand::List(subargs) => {
-			app::list::list(subargs, args.read_unpacked).wrap_err("failed to list archive")
-		}
+		AppSubcommand::List(subargs) => app::list::list(subargs).wrap_err("failed to list archive"),
 		AppSubcommand::Extract(subargs) => {
 			app::extract::extract(subargs, args.read_unpacked).wrap_err("failed to extract archive")
 		}

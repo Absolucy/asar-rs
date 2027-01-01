@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 use crate::error::{Error, Result};
 use byteorder::{LittleEndian, ReadBytesExt};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_with::{hex::Hex, serde_as, DisplayFromStr};
 use std::{
-	collections::HashMap,
+	collections::{BTreeMap, HashMap},
 	fmt::{self, Display},
-	path::PathBuf,
+	io::Read,
+	path::{Component, Path, PathBuf},
 	str::FromStr,
 };
 
@@ -19,12 +20,86 @@ pub(crate) static TEST_ASAR: &[u8] = include_bytes!("../data/test.asar");
 /// It is a recursive structure, and a massive pain in the ass as a result. You
 /// really don't want to manually mess with these — use
 /// [`AsarReader`](crate::reader::AsarReader) instead.
+///
+/// Names in here come straight from the archive and are not checked.
+/// [`AsarReader`](crate::reader::AsarReader) refuses unsafe ones.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, try_from = "RawEntry")]
 pub enum Header {
 	File(File),
-	Directory { files: HashMap<String, Self> },
-	Link { link: PathBuf },
+	Directory {
+		#[serde(serialize_with = "sorted")]
+		files: HashMap<String, Self>,
+	},
+	Link {
+		link: PathBuf,
+	},
+}
+
+/// Every field an entry can have.
+///
+/// An untagged enum copies the whole subtree once per variant it tries, at
+/// every level, so a tiny nested archive could eat gigabytes. It also picked
+/// variants in a different order than Electron does.
+#[serde_as]
+#[derive(Deserialize)]
+struct RawEntry {
+	link: Option<PathBuf>,
+	files: Option<HashMap<String, Header>>,
+	#[serde_as(as = "Option<DisplayFromStr>")]
+	#[serde(default)]
+	offset: Option<usize>,
+	size: Option<usize>,
+	#[serde(default)]
+	unpacked: bool,
+	#[serde(default)]
+	executable: bool,
+	integrity: Option<FileIntegrity>,
+}
+
+impl TryFrom<RawEntry> for Header {
+	type Error = &'static str;
+
+	// same order as electron's archive.cc: link, then files, then unpacked,
+	// then offset
+	fn try_from(raw: RawEntry) -> std::result::Result<Self, Self::Error> {
+		if let Some(link) = raw.link {
+			return Ok(Self::Link { link });
+		}
+		if let Some(files) = raw.files {
+			return Ok(Self::Directory { files });
+		}
+		let location = match raw.offset {
+			_ if raw.unpacked => FileLocation::unpacked(),
+			Some(offset) => FileLocation::offset(offset),
+			None => return Err("entry is not a file, directory, or link"),
+		};
+		let size = raw.size.ok_or("file entry has no size")?;
+		Ok(Self::File(File::new(
+			location,
+			size,
+			raw.executable,
+			raw.integrity,
+		)))
+	}
+}
+
+// HashMap order is random, which made every build of the same app hash
+// differently
+fn sorted<S: Serializer>(
+	files: &HashMap<String, Header>,
+	serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+	serializer.collect_map(files.iter().collect::<BTreeMap<_, _>>())
+}
+
+/// A name must be exactly one plain path component. Anything else (`..`,
+/// `/etc`, `C:`, `a/b`) can land outside whatever folder it gets joined onto.
+pub(crate) fn is_plain_name(name: &str) -> bool {
+	!name.contains(['/', '\\', '\0'])
+		&& Path::new(name)
+			.components()
+			.eq([Component::Normal(name.as_ref())])
 }
 
 impl Header {
@@ -49,14 +124,20 @@ impl Header {
 	/// println!("Header: {header:#?}");
 	/// # Ok::<(), asar::Error>(())
 	/// ```
-	pub fn read<Read: ReadBytesExt>(data: &mut Read) -> Result<(Self, usize)> {
+	pub fn read<R: ReadBytesExt>(data: &mut R) -> Result<(Self, usize)> {
 		data.read_u32::<LittleEndian>()?; // magic number or something idk
 		let header_size = data.read_u32::<LittleEndian>()? as usize;
 		data.read_u32::<LittleEndian>()?;
-		let json_size = data.read_u32::<LittleEndian>()? as usize;
-		let mut bytes = vec![0_u8; json_size];
-		data.read_exact(&mut bytes)?;
-		Ok((serde_json::from_slice(&bytes)?, header_size + 8))
+		let json_size = data.read_u32::<LittleEndian>()?;
+		// this size is just a claim, so only allocate for bytes that really
+		// show up
+		let mut bytes = Vec::new();
+		data.take(json_size.into()).read_to_end(&mut bytes)?;
+		if bytes.len() != json_size as usize {
+			return Err(Error::Truncated);
+		}
+		let offset = header_size.checked_add(8).ok_or(Error::Truncated)?;
+		Ok((serde_json::from_slice(&bytes)?, offset))
 	}
 }
 
@@ -285,7 +366,7 @@ pub struct FileIntegrity {
 }
 
 impl FileIntegrity {
-	pub(crate) fn new(
+	pub(crate) const fn new(
 		algorithm: HashAlgorithm,
 		hash: Vec<u8>,
 		block_size: usize,

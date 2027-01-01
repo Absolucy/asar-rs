@@ -12,7 +12,7 @@ use std::fs;
 
 fn main() -> Result<()> {
 	let asar_file = fs::read("archive.asar")?;
-	let asar = AsarReader::new(&asar_file)?;
+	let asar = AsarReader::new(&asar_file, None)?;
 
 	println!("There are {} files in archive.asar", asar.files().len());
 	for path in asar.files().keys() {
@@ -29,7 +29,7 @@ use std::{fs, path::PathBuf};
 
 fn main() -> Result<()> {
 	let asar_file = fs::read("archive.asar")?;
-	let asar = AsarReader::new(&asar_file)?;
+	let asar = AsarReader::new(&asar_file, None)?;
 
 	let path = PathBuf::from("hello.txt");
 	let file = asar.files().get(&path).unwrap();
@@ -56,13 +56,16 @@ fn main() -> Result<()> {
 
  - `integrity`: Enable integrity checks/calculation.
  - `check-integrity-on-read`: Enable integrity checks when reading an
-   archive, failing if any integrity check fails.
+   archive, failing if any integrity check fails. This catches corruption,
+   not tampering, since the hashes sit in the same archive.
  - `write` - Enable writing an asar archive. **Enabled by default**, also
    enables `integrity`.
+ - `cli` - Build the `asar` command-line tool. **Enabled by default**, turn
+   off default features if you only want the library.
 
 ## License
 
-`asar` is licensed under either the [MIT license](LICENSE-MIT) or the
-[Apache License 2.0](LICENSE-APACHE), at the choice of the user.
+`asar` is licensed under either the [MIT license](LICENSE-MIT.md) or the
+[Apache License 2.0](LICENSE-Apache.md), at the choice of the user.
 
 License: Apache-2.0 OR MIT

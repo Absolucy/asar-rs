@@ -2,27 +2,31 @@
 use super::args::ListArgs;
 use asar::AsarReader;
 use color_eyre::{eyre::WrapErr, Result};
-use std::path::{PathBuf, MAIN_SEPARATOR};
+use std::path::{Path, MAIN_SEPARATOR};
 
-pub fn list(args: ListArgs, read_unpacked: bool) -> Result<()> {
+pub fn list(args: ListArgs) -> Result<()> {
 	let file = std::fs::read(&args.archive)
 		.wrap_err_with(|| format!("failed to read archive {}", args.archive.display()))?;
-	let asar_path = if read_unpacked {
-		Some(args.archive)
-	} else {
-		None
-	};
-	let reader = AsarReader::new(&file, asar_path).wrap_err("failed to read archive")?;
-	let root = PathBuf::from(MAIN_SEPARATOR.to_string());
+	let reader = AsarReader::new(&file, None).wrap_err("failed to read archive")?;
 	for path in reader.files().keys() {
-		let path = root.join(path);
-		println!("{}", path.display());
+		println!("{}", printable(path));
 	}
 	for (path, link) in reader.symlinks() {
-		let path = root.join(path);
-		let link = root.join(link);
-		println!("{} -> {}", path.display(), link.display());
+		println!("{} -> {}", printable(path), printable(link));
 	}
 
 	Ok(())
+}
+
+/// Names can hold terminal control codes, which could fake or hide whole lines.
+fn printable(path: &Path) -> String {
+	let mut out = MAIN_SEPARATOR.to_string();
+	for c in path.to_string_lossy().chars() {
+		if c.is_control() {
+			out.extend(c.escape_default());
+		} else {
+			out.push(c);
+		}
+	}
+	out
 }

@@ -2,77 +2,50 @@
 use super::args::PackArgs;
 use asar::AsarWriter;
 use color_eyre::{
-	eyre::{eyre, WrapErr},
+	eyre::{bail, WrapErr},
 	Result,
 };
 use std::{
-	fs::{self, read_link, File},
+	fs::{self, File},
 	io::BufWriter,
 };
 use walkdir::WalkDir;
-use wax::{Glob, Pattern};
 
 pub fn pack(args: PackArgs) -> Result<()> {
+	// these used to drop the matching files from the app without a word
+	if args.unpack.is_some() || args.unpack_dir.is_some() || args.ordering.is_some() {
+		bail!("--unpack, --unpack-dir and --ordering are not supported yet");
+	}
 	let mut asar = AsarWriter::new();
-	let unpack = args
-		.unpack
-		.as_deref()
-		.map(Glob::new)
-		.transpose()
-		.map_err(|err| eyre!("failed to parse --unpack glob: {}", err))?;
-	let unpack_dir = args
-		.unpack_dir
-		.as_deref()
-		.map(Glob::new)
-		.transpose()
-		.map_err(|err| eyre!("failed to parse --unpack-dir glob: {}", err))?;
-	for entry in WalkDir::new(&args.dir) {
+	let root = fs::canonicalize(&args.dir)
+		.wrap_err_with(|| format!("failed to open {}", args.dir.display()))?;
+	let entries = WalkDir::new(&root)
+		.sort_by_file_name()
+		.into_iter()
+		.filter_entry(|entry| {
+			let hidden = entry.file_name().to_string_lossy().starts_with('.');
+			entry.depth() == 0 || !(args.exclude_hidden && hidden)
+		});
+	for entry in entries {
 		let entry = entry.wrap_err("failed to get directory entry")?;
 		let path = entry.path();
-		if !path.is_file() {
-			continue;
-		}
-		let stripped_path = path.strip_prefix(&args.dir).wrap_err_with(|| {
-			format!(
-				"'{}' is not a prefix of '{}'",
-				args.dir.display(),
-				path.display()
-			)
-		})?;
-		let file_name = path
-			.file_name()
-			.ok_or_else(|| eyre!("failed to get file name for {}", path.display()))?
-			.to_string_lossy();
-		if args.exclude_hidden && file_name.starts_with('.') {
-			continue;
-		}
-		if let (Some(parent), Some(unpack_dir_glob)) = (stripped_path.parent(), &unpack_dir) {
-			if unpack_dir_glob.is_match(parent) {
-				continue;
-			}
-		}
-		if let Some(unpack_glob) = &unpack {
-			if unpack_glob.is_match(stripped_path) {
-				continue;
-			}
-		}
+		let stripped_path = path.strip_prefix(&root)?;
 
-		if path.is_symlink() {
-			let link = read_link(path)
-				.wrap_err_with(|| format!("failed to read link of {}", path.display()))?;
-			let stripped_link = if link.is_absolute() {
-				link.strip_prefix(&args.dir).wrap_err_with(|| {
-					format!(
-						"'{}' is not a prefix of '{}'",
-						args.dir.display(),
-						link.display()
-					)
-				})?
-			} else {
-				&link
-			};
-			asar.write_symlink(stripped_path, stripped_link)
+		if entry.file_type().is_symlink() {
+			let target = fs::canonicalize(path)
+				.wrap_err_with(|| format!("failed to follow link {}", path.display()))?;
+			let link = target.strip_prefix(&root).wrap_err_with(|| {
+				format!(
+					"{} links out of the package, to {}",
+					path.display(),
+					target.display()
+				)
+			})?;
+			asar.write_symlink(stripped_path, link)
 				.wrap_err_with(|| format!("failed to write {} to asar", path.display()))?;
+			continue;
+		}
+		if !entry.file_type().is_file() {
 			continue;
 		}
 

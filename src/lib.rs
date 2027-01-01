@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-#![cfg_attr(docsrs, feature(doc_auto_cfg))]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 #![forbid(unsafe_code)]
 #![warn(
 	clippy::perf,
@@ -66,14 +66,17 @@
 //!
 //!  - `integrity`: Enable integrity checks/calculation.
 //!  - `check-integrity-on-read`: Enable integrity checks when reading an
-//!    archive, failing if any integrity check fails.
+//!    archive, failing if any integrity check fails. This catches corruption,
+//!    not tampering, since the hashes sit in the same archive.
 //!  - `write` - Enable writing an asar archive. **Enabled by default**, also
 //!    enables `integrity`.
+//!  - `cli` - Build the `asar` command-line tool. **Enabled by default**, turn
+//!    off default features if you only want the library.
 //!
 //! # License
 //!
-//! `asar` is licensed under either the [MIT license](LICENSE-MIT) or the
-//! [Apache License 2.0](LICENSE-APACHE), at the choice of the user.
+//! `asar` is licensed under either the [MIT license](https://github.com/Absolucy/asar-rs/blob/main/LICENSE-MIT.md) or the
+//! [Apache License 2.0](https://github.com/Absolucy/asar-rs/blob/main/LICENSE-Apache.md), at the choice of the user.
 
 /// Error handling for parsing, reading, and writing asar archives.
 pub mod error;

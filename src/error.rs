@@ -1,8 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 use serde::de::Error as DeError;
 use serde_json::Error as JsonError;
-use std::{io::Error as IoError, path::PathBuf};
+use std::{
+	io::{Error as IoError, ErrorKind},
+	path::{Path, PathBuf},
+};
 use thiserror::Error as ThisError;
+
+// a dedicated variant would break anyone matching on every `Error`, so that
+// waits for 0.4
+pub(crate) fn invalid_path(path: &Path) -> Error {
+	let shown = path.to_string_lossy().chars().take(200).collect::<String>();
+	Error::Io(IoError::new(
+		ErrorKind::InvalidData,
+		format!("unsafe path in archive: {shown:?}"),
+	))
+}
 
 #[derive(Debug, ThisError)]
 pub enum Error {

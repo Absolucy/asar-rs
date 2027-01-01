@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 use crate::{
-	error::{Error, Result},
-	header::{File, FileIntegrity, FileLocation, HashAlgorithm, Header},
+	error::{invalid_path, Error, Result},
+	header::{is_plain_name, File, FileIntegrity, FileLocation, HashAlgorithm, Header},
 	reader::AsarReader,
 };
 use byteorder::{LittleEndian, WriteBytesExt};
 use std::{
 	collections::{BTreeMap, VecDeque},
-	io::Write,
+	io::{ErrorKind, Write},
 	path::{Component, Path, PathBuf},
 };
 
@@ -24,8 +24,14 @@ pub struct AsarWriter {
 impl AsarWriter {
 	/// Creates a new [`AsarWriter`], with an empty buffer and the default
 	/// [`HashAlgorithm`]
-	pub fn new() -> Self {
-		Self::default()
+	pub const fn new() -> Self {
+		Self {
+			files: BTreeMap::new(),
+			symlinks: BTreeMap::new(),
+			offset: 0,
+			buffer: Vec::new(),
+			hasher: HashAlgorithm::Sha256,
+		}
 	}
 
 	/// Creates a new [`AsarWriter`], with an empty buffer and the given
@@ -33,7 +39,7 @@ impl AsarWriter {
 	///
 	/// Currently useless, as only one [`HashAlgorithm`] —
 	/// [`HashAlgorithm::Sha256`] — is supported
-	pub fn new_with_algorithm(hasher: HashAlgorithm) -> Self {
+	pub const fn new_with_algorithm(hasher: HashAlgorithm) -> Self {
 		Self {
 			files: BTreeMap::new(),
 			symlinks: BTreeMap::new(),
@@ -57,9 +63,23 @@ impl AsarWriter {
 	///
 	/// # Ok::<(), asar::Error>(())
 	/// ```
+	///
+	/// ## Errors
+	///
+	///  - If the archive has unpacked files and the reader was created without
+	///    an `asar_path`, because their contents aren't available.
 	pub fn add_from_reader(&mut self, reader: &AsarReader) -> Result<()> {
 		for (path, file) in reader.files() {
-			self.write_file(path, file.data(), false)?;
+			if file.is_missing() {
+				return Err(Error::UnpackedIoError {
+					path: path.clone(),
+					err: ErrorKind::NotFound.into(),
+				});
+			}
+			self.write_file(path, file.data(), file.executable())?;
+		}
+		for (path, link) in reader.symlinks() {
+			self.write_symlink(path, link)?;
 		}
 		Ok(())
 	}
@@ -70,8 +90,9 @@ impl AsarWriter {
 	///
 	/// ## Errors
 	///
-	///  - If the file already exists in the archive, returns an
-	///    [`Error::FileAlreadyWritten`]
+	///  - If the file already exists in the archive, or would sit where there
+	///    already is a folder, returns an [`Error::FileAlreadyWritten`]
+	///  - If the path has `..` in it, is empty, or isn't UTF-8
 	///
 	/// ## Example
 	///
@@ -91,16 +112,41 @@ impl AsarWriter {
 		self.write_file_impl(path.as_ref(), bytes.as_ref(), executable)
 	}
 
+	/// Write a symbolic link to the archive.
+	///
+	/// `link` is relative to the root of the archive, not to the folder the
+	/// link is in.
 	pub fn write_symlink(&mut self, path: impl AsRef<Path>, link: impl AsRef<Path>) -> Result<()> {
-		self.symlinks
-			.insert(path.as_ref().to_path_buf(), link.as_ref().to_path_buf());
+		let path = self.free_path(path.as_ref())?;
+		self.symlinks.insert(path, link.as_ref().to_path_buf());
 		Ok(())
 	}
 
-	fn write_file_impl(&mut self, path: &Path, bytes: &[u8], executable: bool) -> Result<()> {
-		if self.files.contains_key(path) {
+	/// Turns a path into the form it has in the header, and makes sure nothing
+	/// is there yet.
+	fn free_path(&self, path: &Path) -> Result<PathBuf> {
+		let clean = path
+			.components()
+			.filter(|part| matches!(part, Component::Normal(_) | Component::ParentDir))
+			.map(|part| part.as_os_str().to_str().filter(|name| is_plain_name(name)))
+			.collect::<Option<PathBuf>>()
+			.filter(|path| !path.as_os_str().is_empty())
+			.ok_or_else(|| invalid_path(path))?;
+		let below = |next: Option<&PathBuf>| next.is_some_and(|next| next.starts_with(&clean));
+		// a file can't also be a folder, in either direction
+		let taken = clean
+			.ancestors()
+			.any(|part| self.files.contains_key(part) || self.symlinks.contains_key(part))
+			|| below(self.files.range(clean.clone()..).next().map(|(k, _)| k))
+			|| below(self.symlinks.range(clean.clone()..).next().map(|(k, _)| k));
+		if taken {
 			return Err(Error::FileAlreadyWritten(path.to_path_buf()));
 		}
+		Ok(clean)
+	}
+
+	fn write_file_impl(&mut self, path: &Path, bytes: &[u8], executable: bool) -> Result<()> {
+		let path = self.free_path(path)?;
 		let file = File::new(
 			FileLocation::Offset {
 				offset: self.offset,
@@ -116,7 +162,7 @@ impl AsarWriter {
 		);
 		self.buffer.extend_from_slice(bytes);
 		self.offset += bytes.len();
-		self.files.insert(path.to_path_buf(), file);
+		self.files.insert(path, file);
 		Ok(())
 	}
 
@@ -130,8 +176,6 @@ impl AsarWriter {
 	/// ## Errors
 	///
 	///  - If writing fails, an [std::io::Error] is returned.
-	///  - This can **panic** if an invalid path (such as one containing `.` or
-	///    `..`) was added to the archive.
 	///
 	/// ## Example
 	///
@@ -188,13 +232,7 @@ impl Default for AsarWriter {
 	/// Creates a new [`AsarWriter`], with an empty buffer and the default
 	/// [`HashAlgorithm`]
 	fn default() -> Self {
-		Self {
-			files: BTreeMap::new(),
-			symlinks: BTreeMap::new(),
-			offset: 0,
-			buffer: Vec::new(),
-			hasher: HashAlgorithm::Sha256,
-		}
+		Self::new()
 	}
 }
 
@@ -213,7 +251,11 @@ fn path_to_reverse_components(path: &Path) -> Result<VecDeque<String>> {
 		.collect())
 }
 
-fn recursive_add_to_header(mut path: VecDeque<String>, file_or_symlink: Header, header: &mut Header) {
+fn recursive_add_to_header(
+	mut path: VecDeque<String>,
+	file_or_symlink: Header,
+	header: &mut Header,
+) {
 	let header_map = match header {
 		Header::Directory { files } => files,
 		_ => return,
@@ -236,10 +278,59 @@ fn recursive_add_to_header(mut path: VecDeque<String>, file_or_symlink: Header, 
 mod test {
 	use super::AsarWriter;
 	use crate::{
+		error::Error,
 		header::{Header, TEST_ASAR},
 		reader::AsarReader,
 	};
-	use std::io::Cursor;
+	use std::{io::Cursor, path::Path};
+
+	#[test]
+	fn bad_paths_are_an_error_instead_of_a_panic() {
+		for path in ["", "/", "..", "a/../b", "a\\b"] {
+			let result = AsarWriter::new().write_file(path, b"x", false);
+			assert!(
+				matches!(result, Err(Error::Io(_))),
+				"{path:?} gave {result:?}"
+			);
+		}
+	}
+
+	#[test]
+	fn nothing_gets_silently_replaced() {
+		let taken = |second: &dyn Fn(&mut AsarWriter) -> crate::Result<()>| {
+			let mut writer = AsarWriter::new();
+			writer.write_file("dir/file", b"1", false).unwrap();
+			writer.write_symlink("link", "dir/file").unwrap();
+			matches!(second(&mut writer), Err(Error::FileAlreadyWritten(_)))
+		};
+		assert!(taken(&|w| w.write_file("/dir/file", b"2", false)));
+		assert!(taken(&|w| w.write_file("./dir/file", b"2", false)));
+		assert!(taken(&|w| w.write_file("dir", b"2", false)));
+		assert!(taken(&|w| w.write_file("dir/file/below", b"2", false)));
+		assert!(taken(&|w| w.write_file("link/below", b"2", false)));
+		assert!(taken(&|w| w.write_symlink("dir", "link")));
+		assert!(taken(&|w| w.write_symlink("link", "dir")));
+		assert!(!taken(&|w| w.write_file("dir/other", b"2", false)));
+		assert!(!taken(&|w| w.write_file("dir2", b"2", false)));
+	}
+
+	#[test]
+	fn repacking_keeps_links_and_executables() {
+		let mut first = Vec::new();
+		let mut writer = AsarWriter::new();
+		writer.write_file("run.sh", b"#!/bin/sh", true).unwrap();
+		writer.write_symlink("alias", "run.sh").unwrap();
+		writer.finalize(&mut first).unwrap();
+
+		let reader = AsarReader::new(&first, None).unwrap();
+		let mut second = Vec::new();
+		let mut writer = AsarWriter::new();
+		writer.add_from_reader(&reader).unwrap();
+		writer.finalize(&mut second).unwrap();
+
+		assert!(AsarReader::new(&second, None).unwrap().files()[Path::new("run.sh")].executable());
+		assert_eq!(first, second);
+	}
 
 	#[test]
 	pub fn round_trip() {
